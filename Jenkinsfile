@@ -79,6 +79,7 @@ pipeline {
                           sonarsource/sonar-scanner-cli \
                           -Dsonar.projectKey=$SONAR_PROJECT_KEY \
                           -Dsonar.sources=. \
+                          -Dsonar.working.directory=/tmp/scanner-work \
                           -Dsonar.exclusions=node_modules/**,**/*.test.js \
                           -Dsonar.qualitygate.wait=true
                     '''
