@@ -14,3 +14,4 @@ npm-debug.log*
 # Pipeline leftovers
 kubeconfig
 rendered/
+project.md/

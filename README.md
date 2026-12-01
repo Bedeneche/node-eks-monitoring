@@ -1,21 +1,92 @@
 # End-to-end DevOps project: Node.js app on AWS EKS
 
-A Node.js app that exposes Prometheus metrics, delivered through a full CI/CD and GitOps pipeline:
+A Node.js app that exposes Prometheus metrics, delivered by a full CI/CD + GitOps pipeline on AWS.
+Everything is built with code: Terraform creates the infrastructure, Jenkins builds and scans the app,
+Argo CD deploys it, and Prometheus + Grafana watch it.
 
 | Area | Tool |
 |---|---|
-| Infrastructure as code | Terraform (state in S3) |
-| Source / CI | GitHub, Jenkins, Docker, SonarQube, Trivy, Amazon ECR |
+| Infrastructure as code | Terraform (state stored in S3) |
+| Source and CI | GitHub, Jenkins, Docker, SonarQube, Trivy, Amazon ECR |
 | CD (GitOps) | Argo CD + Kustomize |
-| Runtime | Amazon EKS (Kubernetes), HPA autoscaling |
-| Public access | AWS Load Balancer Controller (ALB), ACM certificate (HTTPS), Route 53 + ExternalDNS |
-| Observability | Prometheus, Alertmanager rules, Grafana dashboard (JSON) |
+| Runtime | Amazon EKS (Kubernetes) with HPA autoscaling |
+| Public access | AWS Load Balancer Controller (ALB). HTTPS with ACM + Route 53 is optional |
+| Observability | Prometheus, alert rules, Grafana dashboard (JSON) |
+
+> New to projects like this? Read [docs/PROJECT-CHECKLIST.md](docs/PROJECT-CHECKLIST.md): what to check at every layer, and how to debug.
+
+## Contents
+1. [What the finished project looks like](#1-what-the-finished-project-looks-like) (screenshots)
+2. [How it works](#2-how-it-works)
+3. [Repository layout](#3-repository-layout)
+4. [Prerequisites](#4-prerequisites)
+5. [Step-by-step runbook](#5-step-by-step-runbook)
+6. [Problems we hit and how they were fixed](#6-problems-we-hit-and-how-they-were-fixed)
+7. [Clean up](#7-clean-up)
+8. [Cost and security notes](#8-cost-and-security-notes)
+9. [Next improvements](#9-next-improvements)
 
 ---
 
-## 1. How it works
+## 1. What the finished project looks like
 
-### The big picture
+Real screenshots from the running project. First the result, then the pieces in the order they are built.
+
+### The running application
+
+**The app is live on the EKS cluster**, deployed by Argo CD from Git and served through the load balancer. The green badge and the Health and Metrics links come from `app.js`.
+
+![The DevOps Monitoring App running on EKS](docs/images/00-app-running.png)
+
+### Infrastructure (Terraform)
+
+**Terraform state is stored remotely in S3** (bucket created by `terraform-bootstrap`, versioned and encrypted). The folder `node-eks-monitoring/` holds the state file of the main project.
+
+![S3 bucket holding the Terraform state](docs/images/01-s3-terraform-state.png)
+
+**Three EC2 instances are running**: one `jenkins` server (also hosts SonarQube) and two `eks` worker nodes, in different availability zones, all passing 3/3 status checks.
+
+![EC2 instances: Jenkins server and two EKS worker nodes](docs/images/02-ec2-jenkins-and-eks-nodes.png)
+
+**The EKS cluster `devops-eks` is Active.**
+
+![EKS cluster devops-eks Active](docs/images/03-eks-cluster-active.png)
+
+### CI (Jenkins, SonarQube, Trivy, ECR)
+
+**Pipeline history.** Each red run was a real problem found by the pipeline and fixed (see section 6). Run #8 is the first fully green run. Runs #9 to #11 take 7 seconds because they are the pipeline's own GitOps commits, skipped on purpose by the `[skip ci]` guard.
+
+![Jenkins pipeline stage history](docs/images/04-jenkins-pipeline-history.png)
+
+**The last lines of build #8**: the image was pushed and the new tag was committed to Git. From here Argo CD takes over.
+
+![Jenkins build 8 console, image pushed and committed](docs/images/05-jenkins-build-8-gitops-commit.png)
+
+**The images in ECR**, one per successful build, tagged `<build number>-<git commit>`. Image `8-1b258d2` shows a "last pulled" time, which proves the EKS nodes pulled it.
+
+![ECR repository with three image tags](docs/images/06-ecr-images.png)
+
+**SonarQube quality gate: Passed.** The project analysed 116 lines of JavaScript and Docker code.
+
+![SonarQube project, quality gate passed](docs/images/07-sonarqube-quality-gate-passed.png)
+
+**SonarQube found 2 real security findings**, even though the gate passed (the default gate only judges *new* code). See "Optional hardening" in section 6.
+
+![SonarQube issues list](docs/images/08-sonarqube-issues.png)
+
+### Monitoring (Prometheus, Grafana)
+
+**Prometheus target health.** Prometheus is scraping the monitoring stack (Grafana and Alertmanager shown). Scroll down on this page to find `serviceMonitor/node-app/node-app-sm`, which should list both app pods as UP.
+
+![Prometheus target health](docs/images/09-prometheus-targets.png)
+
+**The Grafana dashboard "Node App Overview"** loaded automatically from Git. It shows requests per second by status code (the `404` line is the browser asking for `/favicon.ico`), latency percentiles (p50 about 2.5 ms, p99 about 5 ms), CPU and memory per pod.
+
+![Grafana Node App Overview dashboard](docs/images/10-grafana-node-app-dashboard.png)
+
+---
+
+## 2. How it works
 
 ```
                     CI  (Jenkins server, EC2)                         CD  (inside EKS)
@@ -27,245 +98,254 @@ A Node.js app that exposes Prometheus metrics, delivered through a full CI/CD an
                               ┌────▼────┐   pulls image    ┌──────────────────────────────────────────────┐
                               │   ECR   │─────────────────▶│ EKS: namespace node-app                      │
                               └─────────┘                  │  Deployment (2-5 pods, HPA) ─ Service        │
-                                                           │  Ingress ──▶ ALB (HTTPS, ACM cert)           │
-   Users ──https://app.yourdomain.com──▶ Route 53 ──▶ ALB ──▶ pods                                      │
-                                                           │  ServiceMonitor / PrometheusRule / dashboard │
+                                                           │  Ingress ──▶ ALB (public address)            │
+        Users ──http://<alb-address>──▶ ALB ──▶ pods       │  ServiceMonitor / PrometheusRule / dashboard │
                                                            └───────────────┬──────────────────────────────┘
                                                                            │ scrape /metrics
                                                  Prometheus + Grafana + Alertmanager (namespace monitoring)
 ```
 
-### Step by step: what happens when you push code
+### What happens when you push code
+1. You push a change to GitHub.
+2. Jenkins notices (it checks GitHub about every 2 minutes) and runs the pipeline:
+   1. **Test**: `npm test` in a temporary Node container.
+   2. **SonarQube**: code analysis. The build stops if the quality gate fails.
+   3. **Build**: Docker image.
+   4. **Trivy**: image vulnerability scan. The build stops on a fixable CRITICAL finding.
+   5. **Push**: image to ECR with a unique tag such as `8-1b258d2`.
+   6. **GitOps update**: Jenkins edits two lines in `K8s/kustomization.yaml` (image name and tag) and commits with `[skip ci]`.
+3. **Argo CD** sees the new commit within about 3 minutes and deploys it with a zero-downtime rolling update.
+4. **Jenkins never touches the cluster.** Git is the single source of truth. Manual `kubectl` changes are reverted by Argo CD (self-heal). Rolling back means reverting a Git commit.
+5. The `[skip ci]` commit is the loop guard: Jenkins sees its own commit and skips the build.
 
-1. **You push** a change to GitHub.
-2. **Jenkins notices it** (it checks GitHub every ~2 minutes) and starts the pipeline:
-   1. **Test**: runs `npm test` inside a temporary Node container.
-   2. **SonarQube**: scans the code for bugs, vulnerabilities and code smells. If the *quality gate* fails, the build stops.
-   3. **Build**: builds the Docker image.
-   4. **Trivy**: scans the image for known vulnerabilities and fails on fixable CRITICAL ones.
-   5. **Push**: uploads the image to ECR with a unique tag like `42-a1b2c3d` (build number + git commit).
-   6. **GitOps update**: edits two lines in `K8s/kustomization.yaml` (image name and tag), commits with the message `... [skip ci]` and pushes to GitHub.
-3. **Argo CD** (running inside the cluster) sees the new commit within ~3 minutes, renders `K8s/` with Kustomize, and applies the difference. Kubernetes does a rolling update with no downtime.
-4. **The pipeline never touches the cluster.** Git is the single source of truth: what is in `K8s/` is what runs. If someone changes the cluster by hand, Argo CD reverts it (*self-heal*). To roll back, revert the Git commit.
-5. **The `[skip ci]` commit** is the loop guard: when Jenkins polls and sees its own commit it skips the build.
-
-### How the app becomes reachable on HTTPS
-
-- You write an **Ingress** (`K8s/ingress.yaml`) saying "host `app.yourdomain.com` → Service `node-app`".
-- The **AWS Load Balancer Controller** sees the Ingress and creates a real **Application Load Balancer** in your default subnets. It finds the matching **ACM certificate** automatically (Terraform created and validated it), so the ALB serves HTTPS on 443 and redirects HTTP to HTTPS.
-- **ExternalDNS** sees the same Ingress and creates the **Route 53** record pointing the host at the ALB.
-- With `target-type: ip` the ALB sends traffic straight to the pod IPs.
-
-### How the controllers get AWS permissions (no access keys anywhere)
-
-- **Jenkins** uses an *IAM instance role* (push to ECR, describe the cluster, deploy as admin for the one-time bootstrap).
-- **Load Balancer Controller** and **ExternalDNS** use *EKS Pod Identity*: Terraform maps the Kubernetes service account to an IAM role, so only that pod can use those permissions.
+### How permissions work (no access keys stored anywhere)
+- **Jenkins** uses an IAM role on its EC2 instance (push to ECR, describe the cluster, admin on the cluster for the one-time bootstrap).
+- **Load Balancer Controller** (and ExternalDNS if you use a domain) use EKS Pod Identity: Terraform maps a Kubernetes service account to an IAM role.
 
 ### How monitoring works
-
-- The app counts requests and measures latency (`/metrics`).
-- A **ServiceMonitor** tells Prometheus to scrape the app every 15 s. A **PrometheusRule** defines alerts (app down, 5xx > 5%, p95 latency > 500 ms).
-- The **Grafana dashboard** (`K8s/dashboards/node-app-dashboard.json`) is turned into a ConfigMap by Kustomize; Grafana's sidecar loads it automatically. You can also import the JSON by hand (Grafana → Dashboards → New → Import).
-- **metrics-server** (an EKS add-on) feeds CPU numbers to the **HPA**, which scales 2 to 5 pods above 60% CPU.
-
-### How Terraform state is kept
-
-`terraform-bootstrap/` creates a private, versioned, encrypted **S3 bucket** (run once). The main Terraform stores its state there and locks it with an S3 lock file (`use_lockfile`), so state is safe, shared and recoverable.
-
-### Cost choices
-Default VPC and default subnets (no NAT gateway, no custom VPC), no Elastic IP, one ALB, 2 × t3.large worker nodes. See section 7.
+- The app counts requests and measures latency at `/metrics`.
+- A **ServiceMonitor** tells Prometheus to scrape the app every 15 seconds. A **PrometheusRule** defines alerts (app down, 5xx above 5%, p95 latency above 500 ms).
+- The dashboard JSON (`K8s/dashboards/node-app-dashboard.json`) becomes a ConfigMap; Grafana's sidecar loads it automatically.
+- **metrics-server** feeds CPU numbers to the **HPA**, which scales 2 to 5 pods above 60% CPU.
 
 ---
 
-## 2. Repository layout
+## 3. Repository layout
 
 ```
 .
 ├── Jenkinsfile                      CI pipeline
-├── app/                             application + Dockerfile + tests
+├── app/                             application, Dockerfile, tests
 ├── K8s/                             what Argo CD deploys (Kustomize)
 │   ├── kustomization.yaml           image tag (edited by Jenkins) + dashboard ConfigMap
 │   ├── deployment.yaml service.yaml ingress.yaml hpa.yaml pdb.yaml
 │   ├── service-monitor.yaml prometheus-rule.yaml
-│   └── dashboards/node-app-dashboard.json     Grafana dashboard
+│   └── dashboards/node-app-dashboard.json
 ├── gitops/applications/             Argo CD "Application" definitions (rendered by the bootstrap script)
-│   ├── aws-load-balancer-controller.yaml  external-dns.yaml  monitoring.yaml  node-app.yaml
 ├── scripts/
-│   ├── bootstrap-cluster.sh         one-time: install Argo CD and register the applications
+│   ├── bootstrap-cluster.sh         one-time: install Argo CD, register the applications
 │   └── teardown.sh                  clean removal before terraform destroy
-├── terraform-bootstrap/main.tf      creates the S3 bucket for Terraform state (run once)
-└── terraform/                       the infrastructure
-    ├── provider.tf (S3 backend)  variables.tf  main.tf (default VPC lookup + ECR)
-    ├── jenkins.tf  eks.tf  addons.tf (Pod Identity roles)  dns.tf (ACM certificate)
-    ├── outputs.tf  script.sh (installs Jenkins, Docker, SonarQube, Trivy, kubectl, Helm)
-    └── backend.hcl.example
+├── terraform-bootstrap/             creates the S3 bucket for Terraform state (run once)
+├── terraform/                       the infrastructure
+└── docs/
+    ├── PROJECT-CHECKLIST.md         what to check in every project like this
+    ├── ingress-https.yaml.example   HTTPS version of the Ingress (needs a domain)
+    └── images/                      screenshots used in this README
 ```
 
-### What each file does
-
-**Application (`app/`)**
-- `app.js`: Express server. `/` status page, `/health` for probes, `/metrics` for Prometheus. Middleware records `http_requests_total` and `http_request_duration_seconds` with method/route/status labels. Shuts down gracefully on SIGTERM.
-- `app.test.js`: 3 tests (health, home page, metrics) with Node's built-in runner.
-- `package.json` / `package-lock.json`: dependencies and exact versions (`npm ci`).
-- `Dockerfile`: Node 22 Alpine, production dependencies only, runs as non-root UID 1001, with a health check.
-- `.dockerignore`: keeps `node_modules`, tests and git data out of the image.
-
-**Kubernetes (`K8s/`)**
-- `kustomization.yaml`: lists the resources, sets the namespace `node-app`, **holds the image name/tag that Jenkins updates**, and generates the dashboard ConfigMap.
-- `deployment.yaml`: pods, rolling update strategy, probes, resource limits, hardened security context. The image is the placeholder `node-app-image`, replaced by Kustomize.
-- `service.yaml`: internal ClusterIP in front of the pods (label `app: node-app` is what Prometheus selects).
-- `ingress.yaml`: public HTTPS entry through an ALB. **You edit the host here once.**
-- `hpa.yaml`: autoscaling 2 to 5 pods. `pdb.yaml`: keeps at least 1 pod during node drains.
-- `service-monitor.yaml`, `prometheus-rule.yaml`: scraping and alerts.
-
-**GitOps (`gitops/applications/`)**: each file is an Argo CD *Application* ("deploy this chart/path here and keep it in sync"): the load balancer controller, ExternalDNS, the monitoring stack (kube-prometheus-stack) and the app itself (`path: K8s`).
-
-**Scripts**
-- `bootstrap-cluster.sh`: installs Argo CD with Helm, fills in the placeholders (repo URL, cluster, VPC, domain) and applies the Applications. After this, Argo CD installs everything else.
-- `teardown.sh`: deletes the app first so the ALB and DNS record are removed before `terraform destroy`.
-
-**Terraform**
-- `terraform-bootstrap/main.tf`: S3 bucket (versioned, encrypted, not public) for state.
-- `provider.tf`: provider versions and the S3 backend. `variables.tf`: inputs (`allowed_cidr` is required; `domain_name` enables HTTPS).
-- `main.tf`: looks up the default VPC and default subnets (in the AZs you list), tags them for load balancers, creates the ECR repository (immutable tags, keep last 10).
-- `jenkins.tf`: the Jenkins/SonarQube EC2 instance, its security group (SSH, 8080, 9000 from your IP only), IAM role and the rule letting it reach the EKS API privately.
-- `eks.tf`: control plane (public API open only to your IP), managed node group, metrics-server add-on, Jenkins access entry.
-- `addons.tf`: Pod Identity agent and the IAM roles for the load balancer controller and ExternalDNS.
-- `dns.tf`: ACM certificate for `app.<domain>` and the DNS validation records (only when `domain_name` is set).
-- `outputs.tf`: URLs and helper commands. `script.sh`: first-boot installer for the Jenkins server.
-
-**Jenkinsfile**: described stage by stage in section 1.
+### What each part does
+- **`app/`**: Express server with `/` (status page), `/health` (probes) and `/metrics` (Prometheus). Middleware records request counts and latency by method, route and status. 3 tests with Node's built-in runner. The `Dockerfile` uses Node 22 Alpine, production dependencies only, runs as non-root UID 1001, and removes npm from the final image.
+- **`K8s/`**: Deployment (rolling updates, probes, limits, hardened security context), Service (ClusterIP), Ingress (ALB), HPA (2 to 5 pods), PodDisruptionBudget, ServiceMonitor and alert rules. `kustomization.yaml` holds the image name and tag that Jenkins updates.
+- **`gitops/applications/`**: Argo CD Applications for the load balancer controller, the monitoring stack, the app and (optionally) ExternalDNS.
+- **`scripts/`**: `bootstrap-cluster.sh` installs Argo CD and registers the Applications. `teardown.sh` removes the ALB cleanly before `terraform destroy`.
+- **`terraform-bootstrap/`**: S3 bucket (versioned, encrypted, private) for state.
+- **`terraform/`**: default VPC lookup and ECR (`main.tf`), Jenkins/SonarQube EC2 and IAM (`jenkins.tf`), EKS cluster, nodes and add-ons (`eks.tf`), Pod Identity roles (`addons.tf`), optional ACM certificate (`dns.tf`), outputs, and the first-boot installer `script.sh`.
+- **`Jenkinsfile`**: Checkout, Test, SonarQube, Build, Trivy, Push to ECR, Update GitOps manifest.
 
 ---
 
-## 3. Prerequisites
+## 4. Prerequisites
 
-- An AWS account and a laptop with the **AWS CLI configured** (`aws sts get-caller-identity` works) and **Terraform ≥ 1.11**.
-- An **EC2 key pair** (default name `sonarkey`; change `key_name` if yours differs) and its `.pem` file.
-- A **GitHub repository** for this project (public is simplest, because Argo CD then needs no credentials) and a **Personal Access Token** with write access to it.
-- *For HTTPS:* a domain with a **public Route 53 hosted zone**. No domain? Skip `domain_name`; the app is then served over HTTP on the ALB's hostname (see Troubleshooting).
-- The default VPC must exist (`aws ec2 create-default-vpc` recreates it).
+- An AWS account, the **AWS CLI configured** (`aws sts get-caller-identity` works), **Terraform 1.11 or newer**, `kubectl`, and Git.
+- An **EC2 key pair** (the default name is `sonarkey`; use `-var="key_name=..."` for yours) and its `.pem` file.
+- A **GitHub repository** (public is simplest) and a **Personal Access Token** (classic, `repo` scope).
+- *Optional, for HTTPS:* a domain with a public Route 53 hosted zone. Without one the app is served over HTTP on the ALB address.
+- Set an **AWS billing alert** before you start.
 
 ---
 
-## 4. How to run it, step by step
+## 5. Step-by-step runbook
 
-**Step 1: push the project to GitHub**
+Each step ends with a **Check**. Do not move on until it passes.
+
+**Step 1. Push the project to GitHub**
 ```bash
 git init && git add . && git commit -m "initial commit"
 git branch -M main
 git remote add origin https://github.com/<you>/<repo>.git
 git push -u origin main
 ```
+Check: the files are visible on GitHub.
 
-**Step 2: create the S3 bucket for Terraform state (once)**
+**Step 2. Create the Terraform state bucket (once)**
 ```bash
 cd terraform-bootstrap
-terraform init && terraform apply
-# note the output "state_bucket"
+terraform init
+terraform validate
+terraform apply            # type yes; note the state_bucket output
 ```
+Check: the bucket exists in S3 (screenshot 1 shows it after the main apply).
 
-**Step 3: create the infrastructure**
+**Step 3. Create the infrastructure**
 ```bash
 cd ../terraform
 terraform init -backend-config="bucket=<state_bucket>"
-terraform apply \
-  -var="allowed_cidr=$(curl -s ifconfig.me)/32" \
-  -var="domain_name=yourdomain.com"          # omit this line if you have no domain
+terraform validate
+terraform plan  -var="allowed_cidr=$(curl -4 -s ifconfig.me)/32"
+terraform apply -var="allowed_cidr=$(curl -4 -s ifconfig.me)/32"      # about 15 to 20 minutes
 ```
-This takes about 15 to 20 minutes (EKS is the slow part). Save the outputs (`terraform output`).
+Add `-var="domain_name=yourdomain.com"` only if you have a Route 53 domain. Always run `plan` first and read it.
+Check: `terraform output` prints the Jenkins and SonarQube URLs. EC2 shows 3 running instances, EKS shows **Active** (screenshots 2 and 3).
 
-**Step 4: set your domain in the Ingress, then commit**
-Edit the two `app.example.com` lines in `K8s/ingress.yaml` to the value of `terraform output ingress_host`, then `git commit` and `git push`.
-
-**Step 5: configure Jenkins and SonarQube** (wait ~5 min after step 3 for the first-boot script)
-1. Open `jenkins_url`. Unlock with: `ssh -i key.pem ubuntu@<ip> sudo cat /var/lib/jenkins/secrets/initialAdminPassword`. Install the suggested plugins and create your admin user.
-2. Open `sonarqube_url`, log in with `admin` / `admin`, change the password, then **My Account → Security → Generate Token** and copy it.
-3. In Jenkins → *Manage Jenkins → Credentials → Global → Add credentials*:
-   - Kind **Secret text**, ID `sonar-token`, secret = the SonarQube token.
-   - Kind **Username with password**, ID `github-creds`, username = your GitHub username, password = your GitHub token.
-4. *New Item → Pipeline*. Under **Pipeline**, choose *Pipeline script from SCM*, Git, your repo URL, branch `*/main`, script path `Jenkinsfile`. Save.
-
-**Step 6: run the first build**
-Click **Build Now**. When it is green, ECR contains your image and Git has a new commit `ci: deploy node-app <tag> [skip ci]` (pull it locally with `git pull`).
-
-**Step 7: bootstrap the cluster (once)**
+**Step 4. Connect kubectl and check the cluster**
 ```bash
-ssh -i key.pem ubuntu@<jenkins-ip>
+aws eks update-kubeconfig --name devops-eks --region us-east-1
+kubectl get nodes
+kubectl -n kube-system get pods
+```
+Check: 2 nodes `Ready`; coredns, aws-node, kube-proxy, eks-pod-identity-agent and metrics-server all `Running`.
+
+**Step 5. Set up Jenkins and SonarQube** (wait about 5 minutes after Step 3 for first boot)
+```bash
+ssh -i <key>.pem ubuntu@<jenkins-ip>
+sudo tail -f /var/log/cloud-init-output.log          # wait for "finished"
+sudo cat /var/lib/jenkins/secrets/initialAdminPassword
+```
+1. Open Jenkins (`:8080`), unlock it, install the suggested plugins, create your admin user.
+2. Open SonarQube (`:9000`), log in with `admin` / `admin`, change the password, then **My Account → Security → Generate Token**.
+3. In Jenkins, **Manage Jenkins → Credentials → Global → Add Credentials**:
+   - Kind **Secret text**, ID `sonar-token` (the SonarQube token).
+   - Kind **Username with password**, ID `github-creds` (your GitHub username and your **token** as the password). Do **not** choose the "GitHub App" kind.
+4. **New Item → Pipeline → Pipeline script from SCM**, Git, your repo URL, branch `*/main`, script path `Jenkinsfile`.
+
+Check: the job exists and is enabled.
+
+**Step 6. Run the first build**
+Click **Build Now** (not Replay).
+Check: every stage is green (screenshot 4, run #8). ECR has the image (screenshot 6). GitHub has a commit `ci: deploy node-app <tag> [skip ci]`, and `K8s/kustomization.yaml` shows your ECR address (`git pull`, then `grep -A2 newName K8s/kustomization.yaml`). SonarQube shows **Passed** (screenshot 7).
+
+**Step 7. Set the Ingress**
+- **No domain (what this project uses):** `K8s/ingress.yaml` is already HTTP-only. Nothing to change.
+- **With a domain:** copy `docs/ingress-https.yaml.example` over `K8s/ingress.yaml` and replace both `app.example.com` with `terraform output ingress_host`.
+
+Commit with `[skip ci]` in the message (a manifest-only change needs no new image) and push.
+
+**Step 8. Bootstrap the cluster (once, on the Jenkins server)**
+```bash
+ssh -i <key>.pem ubuntu@<jenkins-ip>
 git clone https://github.com/<you>/<repo>.git && cd <repo>
 export REPO_URL=https://github.com/<you>/<repo>.git
-export DOMAIN_NAME=yourdomain.com            # omit if no domain
-./scripts/bootstrap-cluster.sh
+export DOMAIN_NAME=yourdomain.com        # skip this line if you have no domain
+bash scripts/bootstrap-cluster.sh
 ```
-It installs Argo CD and registers four applications. Watch them: `kubectl -n argocd get applications` (all should become *Synced / Healthy* within about 5 to 10 minutes).
-
-**Step 8: verify everything**
+It installs Argo CD, registers the Applications and prints the Argo CD admin password.
+Check (from your laptop):
 ```bash
-kubectl -n node-app get pods,hpa,ingress        # 2 pods Running; ingress has an ALB address
-kubectl -n monitoring get pods                  # Prometheus, Grafana, Alertmanager running
+kubectl -n argocd get applications          # all Synced and Healthy after 5 to 10 minutes
+kubectl -n node-app get pods,hpa,ingress    # 2 pods Running, HPA shows a CPU %, Ingress has an ADDRESS
+kubectl -n monitoring get pods              # Prometheus, Grafana, Alertmanager, operator, exporters Running
 ```
-- Browse to **`https://app.yourdomain.com`** (DNS can take a few minutes the first time).
-- **Argo CD UI:** on the Jenkins server run `kubectl -n argocd port-forward svc/argocd-server 8080:443`, and from your laptop `ssh -i key.pem -L 8080:localhost:8080 ubuntu@<ip>`, then open `https://localhost:8080` (user `admin`, password printed by the bootstrap script).
-- **Prometheus targets:** `kubectl -n monitoring port-forward svc/prometheus-operated 9090` → http://localhost:9090/targets → `node-app` must be **UP**.
-- **Grafana:** `kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80` → http://localhost:3000, user `admin`, password from `kubectl -n monitoring get secret monitoring-grafana -o jsonpath='{.data.admin-password}' | base64 -d`. Open the dashboard **Node App Overview**. **Change the Grafana password.**
+Open `http://<ingress ADDRESS>` after 2 to 3 minutes: you should see the "DevOps Monitoring App" page (see the first screenshot).
 
-**Step 9: test the whole loop**
-1. Change something visible in `app/app.js` (for example the heading), commit and push.
-2. Within ~2 minutes Jenkins builds; within ~3 more minutes Argo CD rolls out the new version. Refresh the site.
-3. Generate load and watch the HPA scale:
-   ```bash
-   kubectl -n node-app run load --rm -it --image=busybox -- /bin/sh -c "while true; do wget -q -O- http://node-app/ >/dev/null; done"
-   kubectl -n node-app get hpa -w
-   ```
+**Step 9. Check monitoring**
+```bash
+kubectl -n monitoring port-forward svc/prometheus-operated 9090
+```
+Open http://localhost:9090/targets: `serviceMonitor/node-app/node-app-sm` must show both pods **UP** (screenshot 9).
+Create traffic, then open Grafana:
+```bash
+for i in $(seq 1 300); do curl -s -o /dev/null http://<ingress ADDRESS>/; done
+kubectl -n monitoring get secret monitoring-grafana -o jsonpath='{.data.admin-password}' | base64 -d; echo
+kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80
+```
+Open http://localhost:3000 (user `admin`), then **Dashboards → Node App Overview** (screenshot 10). Change the Grafana password.
+
+**Step 10. Test the whole loop and autoscaling**
+1. Change the heading in `app/app.js`, run `npm test`, commit and push.
+2. Within about 2 minutes Jenkins builds; about 3 minutes later Argo CD rolls it out. Refresh the page.
+3. Autoscaling:
+```bash
+kubectl -n node-app get hpa -w
+kubectl -n node-app run load --rm -it --image=busybox -- /bin/sh -c 'for i in 1 2 3 4 5; do (while true; do wget -q -O- http://node-app/ >/dev/null; done) & done; wait'
+```
+Check: CPU rises above 60% and replicas climb toward 5, then fall back after about 5 minutes.
 
 ---
 
-## 5. Cleaning up (same day: EKS, EC2 and the ALB are billed hourly)
+## 6. Problems we hit and how they were fixed
 
+These are real errors from building this project. Each one taught a lesson.
+
+| # | Where | Symptom | Cause and fix |
+|---|---|---|---|
+| 1 | Terraform | `No configuration files` | `terraform` commands only work **inside** a folder with `.tf` files. `cd` into `terraform-bootstrap` or `terraform`. |
+| 2 | Terraform | `Missing required provider` | Run `terraform init` **before** `validate`, `plan` or `apply`. |
+| 3 | Terraform | Prompt `bucket / Enter a value` | The backend bucket name is passed at init: `terraform init -backend-config="bucket=<name>"`. Run `terraform-bootstrap` first. |
+| 4 | Terraform | Prompt `var.allowed_cidr` | It is required on purpose. Pass `-var="allowed_cidr=$(curl -4 -s ifconfig.me)/32"`. |
+| 5 | SSH | `Permission denied (publickey)` | Typo in the key path (`Download` instead of `Downloads`), so no key was sent. |
+| 6 | SonarQube | Login rejected | A trailing space in the username field. Test with `curl -u admin:admin localhost:9000/api/authentication/validate`. |
+| 7 | Jenkins | `Oops! ... is not buildable` | The job was disabled, and Replay was used. Enable the job and use **Build Now**. |
+| 8 | Jenkins | `Could not find credentials entry with ID 'sonar-token'` | The credential did not exist yet. Create it with the exact ID. |
+| 9 | Sonar scanner | `AccessDeniedException /tmp/.scannerwork` | The scanner container user could not write its default folder. Fixed with `-Dsonar.working.directory=/tmp/scanner-work`. |
+| 10 | Trivy | 2 CRITICAL findings, build stopped | `proxy-addr` (app dependency): fixed with `npm update proxy-addr && npm audit fix`. `cross-spawn` (inside npm in the base image): fixed by removing npm from the final image. The gate did its job. |
+| 11 | Jenkins | `Couldn't parse private key for GitHub app` | `github-creds` was created with the wrong **Kind** ("GitHub App"). Recreate it as **Username with password**. |
+| 12 | Jenkins | Builds #9 to #11 take 7 seconds | Expected. They are the pipeline's own `[skip ci]` commits. |
+| 13 | Argo CD | `monitoring` shows `OutOfSync` right after install | The stack was still settling. It turned Synced after a few minutes. |
+| 14 | Grafana | `ChunkLoadError`, panels "No data" | `kubectl port-forward` dropped requests. Restart the port-forward, hard-refresh, and generate some traffic. |
+
+### Optional hardening (from the two SonarQube findings in screenshot 8)
+- **`app.js`, "framework discloses version information":** add one line after `const app = express();`
+  ```js
+  app.disable("x-powered-by");
+  ```
+- **`Dockerfile`, "copying recursively might add sensitive data":** copy only what the app needs. Replace `COPY --chown=appuser:appgroup . .` with
+  ```dockerfile
+  COPY --chown=appuser:appgroup app.js ./
+  ```
+  (`.dockerignore` already keeps `node_modules`, tests and git data out.)
+
+A passing quality gate does **not** mean there are no issues. Read the issue list.
+
+---
+
+## 7. Clean up
+
+Do this the same day. EKS, the EC2 instances and the ALB are billed hourly.
 ```bash
-# 1. On the Jenkins server (removes the ALB and DNS record first)
-./scripts/teardown.sh
+# 1. On the Jenkins server, in the repo folder (removes the ALB first)
+bash scripts/teardown.sh
 
 # 2. On your laptop
-cd terraform && terraform destroy -var="allowed_cidr=<same>" -var="domain_name=<same or omit>"
-# 3. Optional: remove the state bucket (it is protected from deletion; empty and delete it in the S3 console)
+cd terraform
+terraform destroy -var="allowed_cidr=<same value you used>"
 ```
+Then confirm nothing is left (see the cost section of [docs/PROJECT-CHECKLIST.md](docs/PROJECT-CHECKLIST.md)). The state bucket is protected from deletion; empty and delete it in the S3 console if you want it gone.
 
 ---
 
-## 6. Troubleshooting
+## 8. Cost and security notes
 
-| Symptom | Likely cause and fix |
-|---|---|
-| `terraform init` complains about the backend | Pass the bucket: `-backend-config="bucket=<name>"`; Terraform must be ≥ 1.11. |
-| Jenkins build fails at SonarQube | Wrong/missing `sonar-token` credential, or SonarQube still starting (give it 3 minutes). Quality gate failures show in the SonarQube UI. |
-| Jenkins build fails at Trivy | A fixable CRITICAL vulnerability: update the base image or the dependency. |
-| Pipeline cannot push to GitHub | `github-creds` token lacks write access, or the branch is protected. |
-| Pods in `ImagePullBackOff` | The first Jenkins build has not run yet (the placeholder image is still in `kustomization.yaml`). Run the pipeline. |
-| Ingress has no ADDRESS | Controller not ready or no permissions: `kubectl -n kube-system logs deploy/aws-load-balancer-controller`. Check the Pod Identity association exists in Terraform. |
-| Browser shows a certificate warning | The Ingress host does not match the ACM certificate domain (`terraform output ingress_host`). |
-| Domain does not resolve | ExternalDNS logs: `kubectl -n external-dns logs deploy/external-dns`; confirm `DOMAIN_NAME` matches your hosted zone. |
-| Node App Overview dashboard missing | `kubectl -n node-app get cm node-app-dashboard` should exist with label `grafana_dashboard=1`; restart the Grafana pod. |
-| `node-app` target is DOWN/missing in Prometheus | Check the Service has label `app: node-app` and the ServiceMonitor is in namespace `node-app`. |
-| HPA shows `<unknown>` | metrics-server add-on not ready yet: `kubectl -n kube-system get pods`. |
-| `terraform destroy` hangs on network pieces | An ALB/target group was left behind: delete the Ingress first (`teardown.sh`), then retry. |
+- **Biggest items:** EKS control plane (about $0.10 per hour), 2 worker nodes and the Jenkins/SonarQube server (all `t3.large`), and one ALB. Use `-var="node_capacity_type=SPOT"` for cheaper nodes.
+- **Saved by design:** no NAT gateway, no Elastic IP, default VPC.
+- Every public IPv4 address costs about $0.005 per hour (Jenkins, 2 nodes, the ALB).
+- **The Jenkins IP changes** after a stop and start. Run `terraform output jenkins_url`.
+- Worker nodes are in public subnets and accept no inbound internet traffic except through the ALB. Production would use private nodes with a NAT.
+- SSH, Jenkins (8080) and SonarQube (9000) are open **only to your IP**. If your ISP changes your IP, update `allowed_cidr` and run `terraform apply`.
+- Argo CD and Grafana are reachable only through `kubectl port-forward`.
+- Pods run as non-root with a read-only filesystem. Images are scanned (Trivy) and ECR tags are immutable.
+- Keep tokens (GitHub, SonarQube, Argo CD, Grafana) out of Git and out of chats.
+- **Before you publish screenshots:** several show your AWS account ID and server IP. These are not credentials, but crop or blur them if you prefer.
+- Chart versions in `gitops/applications/` use `*` and `1.*`. Pin exact versions once everything works.
 
-**No domain? HTTP only.** In `K8s/ingress.yaml` delete the `tls:` block, the `host:` line, and the annotations `listen-ports` and `ssl-redirect`. Skip `DOMAIN_NAME`. After sync, the app is at `http://<ALB hostname>` (`kubectl -n node-app get ingress`).
-
----
-
-## 7. Cost and security notes
-
-- **Biggest items:** EKS control plane (about $0.10/h), 2 × t3.large nodes, the Jenkins/SonarQube t3.large, one ALB (about $16 to $25/month). Use `-var="node_capacity_type=SPOT"` for cheaper nodes.
-- **Saved by design:** no NAT gateway (about $32/month), no Elastic IP, no second load balancer.
-- AWS bills about $0.005/h per public IPv4 address (Jenkins, the 2 nodes, the ALB): a few dollars a month.
-- **Jenkins IP changes** after a stop/start; run `terraform output jenkins_url`. Jenkins reaches the cluster over the private endpoint, so nothing else breaks.
-- Worker nodes are in public subnets (to avoid a NAT). They accept no inbound traffic from the internet except via the ALB. Production would use private nodes with a NAT.
-- SSH, Jenkins (8080) and SonarQube (9000) are open **only to your IP** (`allowed_cidr`); the EKS public API likewise. Update the variable and re-apply if your IP changes.
-- Argo CD and Grafana are reachable only through port-forward, never publicly.
-- Pods run non-root, read-only filesystem, no privilege escalation; images are scanned (Trivy) and ECR tags are immutable.
-- The load balancer controller's IAM policy is downloaded from the official repository's `main` branch at plan time (`lbc_iam_policy_url`); pin it to a release tag for stricter control.
-- Chart versions in `gitops/applications/` use `*` / `1.*`: pin exact versions once everything works.
-
-## 8. Ideas to extend
-Argo CD notifications to Slack, a separate config repository for manifests, private nodes + NAT, OWASP Dependency-Check, Argo Rollouts (canary), Karpenter.
+## 9. Next improvements
+HTTPS with a domain (ACM + Route 53 + ExternalDNS, already prepared in Terraform), Argo CD notifications to Slack, a separate config repository for manifests, private nodes with a NAT, OWASP Dependency-Check, Argo Rollouts (canary), Karpenter.
