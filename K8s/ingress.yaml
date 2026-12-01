@@ -1,0 +1,29 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress                       # the AWS Load Balancer Controller turns this into an Application Load Balancer (ALB)
+metadata:
+  name: node-app
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing          # public ALB
+    alb.ingress.kubernetes.io/target-type: ip                  # ALB sends traffic straight to pod IPs
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"              # http:// is redirected to https://
+    alb.ingress.kubernetes.io/healthcheck-path: /health        # ALB health check
+    alb.ingress.kubernetes.io/success-codes: "200"
+    # No certificate ARN needed: because of the "tls" block below, the controller finds the
+    # ACM certificate whose domain matches the host (Terraform creates and validates it).
+spec:
+  ingressClassName: alb
+  tls:
+    - hosts:
+        - app.example.com           # <-- CHANGE to your domain: terraform output app_url (e.g. app.yourdomain.com)
+  rules:
+    - host: app.example.com         # <-- CHANGE to the same value. ExternalDNS creates this DNS record automatically
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: node-app
+                port:
+                  number: 80

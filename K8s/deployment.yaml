@@ -1,0 +1,61 @@
+apiVersion: apps/v1                 # API group for Deployments
+kind: Deployment                    # keeps N identical pods running and handles rolling updates
+metadata:
+  name: node-app
+  labels:
+    app: node-app
+spec:
+  # NOTE: no "replicas:" here on purpose. The HPA owns the replica count;
+  # setting it here would reset it on every `kubectl apply`.
+  selector:
+    matchLabels:
+      app: node-app                 # which pods this Deployment manages
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0             # never drop below desired pods during a release
+      maxSurge: 1                   # start 1 extra new pod, then remove an old one
+  template:
+    metadata:
+      labels:
+        app: node-app               # must match selector above
+    spec:
+      terminationGracePeriodSeconds: 30   # time for the app's SIGTERM handler to finish requests
+      securityContext:                    # pod-level hardening
+        runAsNonRoot: true                # refuse to start if image runs as root
+        runAsUser: 1001                   # same UID created in the Dockerfile
+        seccompProfile:
+          type: RuntimeDefault            # default syscall filter
+      containers:
+      - name: app
+        image: node-app-image              # PLACEHOLDER: kustomize "images:" (kustomization.yaml) sets the real ECR image + tag
+        ports:
+        - name: http
+          containerPort: 3000             # port the Node app listens on
+        env:
+        - name: PORT
+          value: "3000"
+        readinessProbe:                   # pod receives traffic only when this passes
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        livenessProbe:                    # kubelet restarts the container if this keeps failing
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 15
+          periodSeconds: 20
+        resources:
+          requests:                       # guaranteed minimum (HPA % is calculated against CPU request)
+            memory: "128Mi"
+            cpu: "100m"
+          limits:                         # hard ceiling
+            memory: "512Mi"
+            cpu: "500m"
+        securityContext:                  # container-level hardening
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true    # app writes nothing to disk
+          capabilities:
+            drop: ["ALL"]

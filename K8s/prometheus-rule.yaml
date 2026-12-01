@@ -1,0 +1,35 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule                # alert rules picked up by Prometheus
+metadata:
+  name: node-app-alerts
+  labels:
+    release: prometheus             # same label rule as the ServiceMonitor
+spec:
+  groups:
+  - name: node-app
+    rules:
+    - alert: NodeAppDown
+      expr: sum(up{job="node-app"}) == 0 or absent(up{job="node-app"})   # no target is up at all
+      for: 1m
+      labels:
+        severity: critical
+      annotations:
+        summary: "node-app is down (no healthy scrape targets)"
+    - alert: NodeAppHighErrorRate
+      expr: |
+        sum(rate(http_requests_total{job="node-app",status_code=~"5.."}[5m]))
+          / sum(rate(http_requests_total{job="node-app"}[5m])) > 0.05
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "More than 5% of node-app requests return 5xx"
+    - alert: NodeAppHighLatency
+      expr: |
+        histogram_quantile(0.95,
+          sum(rate(http_request_duration_seconds_bucket{job="node-app"}[5m])) by (le)) > 0.5
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "node-app p95 latency is above 500 ms"

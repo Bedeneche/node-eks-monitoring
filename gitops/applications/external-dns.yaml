@@ -1,0 +1,38 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: external-dns
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://kubernetes-sigs.github.io/external-dns/
+    chart: external-dns
+    targetRevision: "1.*"
+    helm:
+      valuesObject:
+        provider:
+          name: aws
+        env:
+          - name: AWS_DEFAULT_REGION
+            value: __AWS_REGION__
+        sources:
+          - ingress                  # watch Ingress objects
+        domainFilters:
+          - __DOMAIN_NAME__          # only touch this DNS zone
+        policy: sync                 # create AND delete records to match Ingresses
+        txtOwnerId: __CLUSTER_NAME__ # marks the records this cluster owns
+        serviceAccount:
+          create: true
+          name: external-dns         # must match the Pod Identity association in Terraform
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: external-dns
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

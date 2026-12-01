@@ -1,0 +1,17 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor                # CRD from kube-prometheus-stack: tells Prometheus what to scrape
+metadata:
+  name: node-app-sm
+  labels:
+    release: prometheus             # Prometheus only loads monitors with this label (= helm release name)
+spec:
+  selector:
+    matchLabels:
+      app: node-app                 # match Services that carry this label (see service.yaml)
+  namespaceSelector:
+    matchNames:
+      - node-app                    # the namespace Argo CD deploys the app into
+  endpoints:
+  - port: http                      # name of the Service port (not the number)
+    interval: 15s                   # scrape every 15 seconds
+    path: /metrics

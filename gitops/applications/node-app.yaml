@@ -1,0 +1,29 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: node-app
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io   # deleting this Application removes the Ingress, and so the ALB
+spec:
+  project: default
+  source:
+    repoURL: __REPO_URL__            # YOUR GitHub repo (the one Jenkins commits to)
+    targetRevision: main
+    path: K8s                        # folder with kustomization.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: node-app
+  syncPolicy:
+    automated:
+      prune: true                    # delete things removed from Git
+      selfHeal: true                 # undo manual changes made with kubectl
+    syncOptions:
+      - CreateNamespace=true
+      - SkipDryRunOnMissingResource=true   # the ServiceMonitor CRD may not exist yet on the first sync
+    retry:
+      limit: 10
+      backoff:
+        duration: 20s
+        factor: 2
+        maxDuration: 5m

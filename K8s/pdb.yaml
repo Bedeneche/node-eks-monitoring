@@ -1,0 +1,9 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget          # protects availability during node drains/upgrades
+metadata:
+  name: node-app-pdb
+spec:
+  minAvailable: 1                  # at least 1 pod must stay up while nodes are drained
+  selector:
+    matchLabels:
+      app: node-app

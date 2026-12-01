@@ -1,0 +1,42 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://prometheus-community.github.io/helm-charts
+    chart: kube-prometheus-stack     # Prometheus + Alertmanager + Grafana + node-exporter + kube-state-metrics
+    targetRevision: "*"              # latest; pin an exact chart version once it works
+    helm:
+      valuesObject:
+        grafana:
+          sidecar:
+            dashboards:
+              enabled: true
+              label: grafana_dashboard
+              labelValue: "1"
+              searchNamespace: ALL   # load dashboards from ConfigMaps in any namespace (our app's namespace)
+        prometheus:
+          prometheusSpec:
+            serviceMonitorSelectorNilUsesHelmValues: false   # pick up ServiceMonitors from every namespace
+            podMonitorSelectorNilUsesHelmValues: false
+            ruleSelectorNilUsesHelmValues: false             # pick up PrometheusRules from every namespace
+            retention: 3d
+            resources:
+              requests:
+                cpu: 200m
+                memory: 512Mi
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true         # needed: the chart's CRDs are too large for a normal apply

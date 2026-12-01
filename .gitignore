@@ -1,0 +1,16 @@
+# Terraform: never commit state (it can hold secrets) or the local plugin cache
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+.terraform/
+crash.log
+*.tfvars
+# keep the provider lock file -> do NOT ignore .terraform.lock.hcl
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Pipeline leftovers
+kubeconfig
+rendered/

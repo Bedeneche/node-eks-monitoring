@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service                       # stable internal address in front of the pods
+metadata:
+  name: node-app
+  labels:
+    app: node-app                   # the ServiceMonitor selects Services by THIS label
+spec:
+  selector:
+    app: node-app                   # send traffic to pods with this label
+  ports:
+    - name: http                    # name is referenced by the ServiceMonitor ("port: http")
+      protocol: TCP
+      port: 80
+      targetPort: 3000
+  type: ClusterIP                   # internal only: the ALB (created from ingress.yaml) is the public entry point

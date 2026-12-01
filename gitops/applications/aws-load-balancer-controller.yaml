@@ -1,0 +1,29 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application                    # "deploy this Helm chart to this cluster and keep it in sync"
+metadata:
+  name: aws-load-balancer-controller
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io   # deleting the Application also deletes what it created
+spec:
+  project: default
+  source:
+    repoURL: https://aws.github.io/eks-charts
+    chart: aws-load-balancer-controller
+    targetRevision: "1.*"            # latest 1.x chart; pin an exact version once it works
+    helm:
+      valuesObject:
+        clusterName: __CLUSTER_NAME__
+        region: __AWS_REGION__
+        vpcId: __VPC_ID__            # set explicitly because pods cannot read the instance metadata service
+        replicaCount: 1              # lab size
+        serviceAccount:
+          create: true
+          name: aws-load-balancer-controller   # must match the Pod Identity association in Terraform
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

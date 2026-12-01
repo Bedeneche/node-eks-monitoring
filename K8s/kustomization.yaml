@@ -1,0 +1,32 @@
+# Kustomize entry point. Argo CD reads this folder from Git and applies the result.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: node-app                     # every resource below is created in this namespace
+
+resources:
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+  - hpa.yaml
+  - pdb.yaml
+  - service-monitor.yaml
+  - prometheus-rule.yaml
+
+# The Jenkins pipeline rewrites ONLY these two lines after every successful build,
+# commits the change to Git, and Argo CD rolls the new image out. (This is the GitOps hand-off.)
+images:
+  - name: node-app-image                # placeholder image name used in deployment.yaml
+    newName: 123456789012.dkr.ecr.us-east-1.amazonaws.com/node-repo
+    newTag: latest
+
+# Turns the Grafana dashboard JSON file into a ConfigMap. Grafana's sidecar watches for
+# ConfigMaps labelled grafana_dashboard=1 and loads them automatically.
+configMapGenerator:
+  - name: node-app-dashboard
+    files:
+      - node-app-dashboard.json=dashboards/node-app-dashboard.json
+    options:
+      disableNameSuffixHash: true
+      labels:
+        grafana_dashboard: "1"

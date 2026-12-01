@@ -1,0 +1,2 @@
+# Force Unix (LF) line endings so Windows CRLF never reaches Linux tools
+* text=auto eol=lf
