@@ -17,8 +17,8 @@ resources:
 # commits the change to Git, and Argo CD rolls the new image out. (This is the GitOps hand-off.)
 images:
   - name: node-app-image                # placeholder image name used in deployment.yaml
-    newName: 123456789012.dkr.ecr.us-east-1.amazonaws.com/node-repo
-    newTag: latest
+    newName: 378591035530.dkr.ecr.us-east-1.amazonaws.com/node-repo
+    newTag: 8-1b258d2
 
 # Turns the Grafana dashboard JSON file into a ConfigMap. Grafana's sidecar watches for
 # ConfigMaps labelled grafana_dashboard=1 and loads them automatically.
