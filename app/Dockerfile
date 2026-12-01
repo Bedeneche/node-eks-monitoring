@@ -16,7 +16,8 @@ RUN addgroup -S -g 1001 appgroup && adduser -S -u 1001 -G appgroup appuser
 COPY --chown=appuser:appgroup package*.json ./
 
 # Exact versions from package-lock.json, no dev dependencies (--production is deprecated)
-RUN npm ci --omit=dev && npm cache clean --force
+RUN npm ci --omit=dev && npm cache clean --force \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 
 # Now copy the application source (filtered by .dockerignore), owned by appuser
 # directly -> no extra "chown -R" layer that duplicates every file.
